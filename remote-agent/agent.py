@@ -46,6 +46,40 @@ if IS_WIN:
     except Exception:
         pass
 
+def is_admin():
+    """Läuft das Programm mit Administratorrechten? (Nur Windows relevant.)
+    Ohne Adminrechte kann Windows Eingaben NICHT an Programme schicken, die
+    selbst als Administrator laufen (z. B. Einstellungen, regedit) – Klicks und
+    Einfügen bleiben dort wirkungslos. Auch die UAC-Sicherheitsabfrage ist dann
+    nicht steuerbar."""
+    if not IS_WIN:
+        return True
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin():
+    """Startet dasselbe Programm mit Administratorrechten neu (Windows, UAC-Abfrage).
+    Gibt True zurück, wenn der Neustart angestoßen wurde."""
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes
+        if FROZEN:
+            exe = sys.executable
+            params = " ".join('"%s"' % a for a in sys.argv[1:])
+        else:
+            exe = sys.executable
+            params = " ".join('"%s"' % a for a in sys.argv)
+        r = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+        return int(r) > 32
+    except Exception:
+        return False
+
+
 BASE_URL = os.environ.get("IR_REMOTE_URL", "https://intranet.alexreviewit.at").rstrip("/")
 AGENT_EP = BASE_URL + "/api/remote/agent"
 APP_NAME = "Alex Reviewit Fernwartung"
@@ -95,6 +129,71 @@ def config_dir():
 
 
 CONFIG_FILE = os.path.join(config_dir(), "device.json")
+
+# ---------------------------------------------------------------------------
+# Windows-UAC: Abfrage auf den normalen Desktop holen (nur mit Adminrechten)
+# ---------------------------------------------------------------------------
+# Standardmäßig zeigt Windows die UAC-Abfrage auf einem GESCHÜTZTEN Desktop, den
+# ein normales Programm weder sehen noch bedienen kann -> aus der Ferne „geht
+# dann nichts mehr". Wie TeamViewer/AnyDesk schalten wir das – NUR während einer
+# laufenden Sitzung und NUR mit Adminrechten – kurz ab, damit die Abfrage auf dem
+# normalen Bildschirm erscheint und steuerbar ist. Danach wird der ursprüngliche
+# Wert IMMER wieder hergestellt (auch nach einem Absturz, siehe Wächterdatei).
+_SECDESK_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+_SECDESK_VALUE = "PromptOnSecureDesktop"
+_SECDESK_GUARD = os.path.join(config_dir(), "secure-desktop-restore.json")
+
+
+def _secure_desktop_write(value):
+    """Setzt PromptOnSecureDesktop und gibt den vorher gespeicherten Wert zurück."""
+    if not IS_WIN:
+        return None
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SECDESK_KEY, 0,
+                           winreg.KEY_READ | winreg.KEY_WRITE)
+        try:
+            prev, _ = winreg.QueryValueEx(k, _SECDESK_VALUE)
+        except Exception:
+            prev = None
+        winreg.SetValueEx(k, _SECDESK_VALUE, 0, winreg.REG_DWORD, int(value))
+        winreg.CloseKey(k)
+        return prev
+    except Exception:
+        return None
+
+
+def secure_desktop_disable():
+    """UAC-Abfrage auf den normalen Desktop holen. Merkt sich den alten Wert in
+    einer Wächterdatei, damit er selbst nach einem Absturz wiederhergestellt wird."""
+    if not (IS_WIN and is_admin()):
+        return
+    try:
+        prev = _secure_desktop_write(0)
+        with open(_SECDESK_GUARD, "w", encoding="utf-8") as f:
+            json.dump({"prev": (1 if prev is None else int(prev))}, f)
+    except Exception:
+        pass
+
+
+def secure_desktop_restore():
+    """Ursprünglichen UAC-Zustand wiederherstellen (Standard: geschützter Desktop an)."""
+    if not IS_WIN:
+        return
+    prev = 1
+    try:
+        if os.path.exists(_SECDESK_GUARD):
+            with open(_SECDESK_GUARD, "r", encoding="utf-8") as f:
+                prev = int(json.load(f).get("prev", 1))
+    except Exception:
+        prev = 1
+    if is_admin():
+        _secure_desktop_write(prev)
+    try:
+        if os.path.exists(_SECDESK_GUARD):
+            os.remove(_SECDESK_GUARD)
+    except Exception:
+        pass
 
 
 def load_config():
@@ -305,26 +404,48 @@ class InputHandler:
         y = int(max(0.0, min(1.0, m.get("y", 0))) * self.track.height) + self.track.monitor.get("top", 0)
         return x, y
 
+    def _place(self, m):
+        """Mauszeiger setzen UND dem System kurz Zeit geben, die Bewegung zu
+        verarbeiten. Ohne diese winzige Pause klickt pynput gelegentlich noch an
+        der vorherigen Stelle – das fühlt sich an wie „kann nicht richtig klicken"."""
+        xy = self._xy(m)
+        _mouse.position = xy
+        try:
+            time.sleep(0.012)
+        except Exception:
+            pass
+        return xy
+
     def handle(self, m):
         t = m.get("t")
         try:
             if t == "m":
                 _mouse.position = self._xy(m)
             elif t == "d":
-                _mouse.position = self._xy(m); _mouse.press(_BTN.get(m.get("b", 0), pmouse.Button.left))
+                self._place(m); _mouse.press(_BTN.get(m.get("b", 0), pmouse.Button.left))
             elif t == "u":
-                _mouse.position = self._xy(m); _mouse.release(_BTN.get(m.get("b", 0), pmouse.Button.left))
+                self._place(m); _mouse.release(_BTN.get(m.get("b", 0), pmouse.Button.left))
             elif t == "w":
-                dx = -1 if m.get("dx", 0) > 0 else (1 if m.get("dx", 0) < 0 else 0)
-                dy = -1 if m.get("dy", 0) > 0 else (1 if m.get("dy", 0) < 0 else 0)
-                _mouse.scroll(dx, dy)
+                # Vorzeichen wie im Browser (deltaY>0 = nach unten), aber mehrere
+                # Zeilen pro „Rastung", sonst scrollt es quälend langsam.
+                sx = -1 if m.get("dx", 0) > 0 else (1 if m.get("dx", 0) < 0 else 0)
+                sy = -1 if m.get("dy", 0) > 0 else (1 if m.get("dy", 0) < 0 else 0)
+                if sy:
+                    _mouse.scroll(0, sy * 3)
+                if sx:
+                    _mouse.scroll(sx * 3, 0)
             elif t == "k":
                 k = _to_key(m.get("k"))
                 if k is None:
                     return
                 _kbd.press(k) if m.get("down") else _kbd.release(k)
             elif t == "txt":
-                _kbd.type(str(m.get("s", ""))[:500])
+                _kbd.type(str(m.get("s", ""))[:2000])
+            elif t == "paste":
+                # Einfügen auslösen (Strg+V bzw. ⌘+V). Die Zwischenablage wurde
+                # kurz zuvor per 'clip' mit dem Text des Helfers gefüllt.
+                mod = pkeyboard.Key.cmd if IS_MAC else pkeyboard.Key.ctrl
+                _kbd.press(mod); _kbd.press("v"); _kbd.release("v"); _kbd.release(mod)
             elif t == "combo" and m.get("name") == "cad":
                 for key in (pkeyboard.Key.ctrl, pkeyboard.Key.alt, pkeyboard.Key.delete):
                     _kbd.press(key)
@@ -436,7 +557,7 @@ class UI:
         self._pw_style = "random"
 
     # ---- Hauptfenster (Schnellhilfe) ----
-    def show_main(self, on_close):
+    def show_main(self, on_close, on_admin=None):
         if self.main and self.main.winfo_exists():
             return
         W = 420
@@ -465,6 +586,20 @@ class UI:
         st = tk.Frame(pad, bg=BG); st.pack(padx=34, pady=(2, 6))
         self.status_dot = tk.Label(st, text="●", bg=BG, fg="#F5B14C", font=ui_font(11)); self.status_dot.pack(side="left", padx=(0, 7))
         self.status_lbl = tk.Label(st, text="Bereit – warte auf Verbindung …", bg=BG, fg=MUT, font=ui_font(10)); self.status_lbl.pack(side="left")
+        # Windows: Adminrechte-Hinweis / -Knopf. Ohne Adminrechte kann der Helfer
+        # in Programmen, die als Administrator laufen, nicht klicken/tippen und die
+        # UAC-Abfrage bleibt unsteuerbar.
+        if IS_WIN:
+            if is_admin():
+                tk.Label(pad, text="🛡 Läuft mit Administratorrechten", bg=BG, fg=OK,
+                         font=ui_font(9, "bold")).pack(padx=34, pady=(2, 2))
+            elif on_admin:
+                tk.Button(pad, text="🛡 Als Administrator neu starten", command=on_admin,
+                          bg=PANEL, fg=FG, activebackground="#2A3150", relief="flat",
+                          padx=12, pady=6, font=ui_font(9, "bold"), cursor="hand2", bd=0
+                          ).pack(padx=34, pady=(2, 2))
+                tk.Label(pad, text="Nötig, damit der Helfer auch Administrator-Fenster\nund Windows-Sicherheitsabfragen bedienen kann.",
+                         bg=BG, fg=FAINT, font=ui_font(8), justify="center").pack(padx=34, pady=(0, 4))
         tk.Label(pad, text="Niemand sieht deinen Bildschirm, bevor du zustimmst.\nDieses Fenster kannst du jederzeit schließen.",
                  bg=BG, fg=MUT, font=ui_font(9), justify="center").pack(padx=34, pady=(8, 6))
         tk.Label(pad, text="🔒 Ende-zu-Ende verschlüsselt · " + BASE_URL.replace("https://", ""),
@@ -683,6 +818,16 @@ class UI:
         self._update_later.pack(side="right", padx=(0, 10), pady=9)
         self._update_btn = tk.Button(self.update_bar, text="Jetzt aktualisieren", bg=OK, fg="#06250F", relief="flat",
                                      padx=12, pady=4, font=ui_font(9, "bold"), cursor="hand2", bd=0); self._update_btn.pack(side="right", pady=9)
+        # Windows: Adminrechte-Hinweis / -Knopf (für Admin-Fenster & UAC-Abfragen)
+        if IS_WIN:
+            arow = tk.Frame(pad, bg=BG); arow.pack(padx=34, pady=(4, 0), anchor="w")
+            if is_admin():
+                tk.Label(arow, text="🛡 Läuft mit Administratorrechten", bg=BG, fg=OK,
+                         font=ui_font(9, "bold")).pack(side="left")
+            elif cb.get("admin"):
+                tk.Button(arow, text="🛡 Als Administrator neu starten", command=cb["admin"],
+                          bg=PANEL, fg=FG, activebackground="#2A3150", relief="flat",
+                          padx=12, pady=6, font=ui_font(9, "bold"), cursor="hand2", bd=0).pack(side="left")
         # Aktionen
         act = tk.Frame(pad, bg=BG); act.pack(padx=34, pady=(14, 6), fill="x")
         tk.Button(act, text="Intranet öffnen", command=cb["open"], bg=ACC, fg="#0C0A26", activebackground="#a99bff",
@@ -1372,6 +1517,8 @@ class Agent:
         await sig.call(dict({"action": "answer", "sid": sid, "sdp": pc.localDescription.sdp}, **self.ident))
         self.ui.run_soon(lambda: self.ui.show_banner(who, self.request_disconnect))
         self.ui.run_soon(lambda: self.ui.set_status("Verbunden mit %s" % who, OK, OK))
+        # Mit Adminrechten: UAC-Abfragen für die Dauer der Sitzung steuerbar machen.
+        secure_desktop_disable()
 
         while not self.stop:
             if self._disconnect_evt.is_set():
@@ -1390,6 +1537,8 @@ class Agent:
             except Exception:
                 pass
             await asyncio.sleep(2.0)
+        # UAC wieder auf den geschützten Desktop zurückstellen (Normalzustand).
+        secure_desktop_restore()
         try:
             await sig.call(dict({"action": "end", "sid": sid, "reason": "beendet"}, **self.ident))
         except Exception:
@@ -1510,6 +1659,10 @@ def main():
     ap.add_argument("--tray", action="store_true", help="Vollversion versteckt im Infobereich starten (Autostart)")
     args, _ = ap.parse_known_args()
 
+    # Sicherheitsnetz: falls eine frühere Sitzung die UAC-Einstellung nicht
+    # zurücksetzen konnte (z. B. Absturz), jetzt den Normalzustand herstellen.
+    secure_desktop_restore()
+
     if args.enroll:
         sys.exit(run_enroll(args))
 
@@ -1545,8 +1698,28 @@ def main():
 
     agent = Agent(ui, mode)
 
+    def relaunch_admin():
+        """Schnellhilfe mit Administratorrechten neu starten (Windows)."""
+        try:
+            from tkinter import messagebox
+            ok = messagebox.askokcancel(
+                APP_NAME,
+                "Die Schnellhilfe wird mit Administratorrechten neu gestartet.\n\n"
+                "• Windows zeigt gleich eine Sicherheitsabfrage – bitte auf „Ja“ tippen.\n"
+                "• Danach erscheint ein NEUER Sitzungscode; nenne ihn der helfenden Person.\n\n"
+                "Das ist nötig, damit auch Administrator-Fenster und Windows-Abfragen\n"
+                "ferngesteuert werden können.")
+            if not ok:
+                return
+        except Exception:
+            pass
+        if relaunch_as_admin():
+            agent.request_quit()
+        else:
+            ui.info(APP_NAME, "Neustart mit Administratorrechten wurde abgebrochen oder ist fehlgeschlagen.")
+
     if mode == "quick":
-        ui.show_main(agent.request_quit)
+        ui.show_main(agent.request_quit, on_admin=relaunch_admin)
     else:
         cfg = load_config()
         ident = str(cfg.get("device", ""))[-9:].upper() or "–"
@@ -1635,7 +1808,8 @@ def main():
 
         ui.show_host(cfg.get("name") or device_label(), ident,
                      {"close": agent.request_quit, "open": open_intranet, "mode": change_mode,
-                      "pwstyle": on_pwstyle, "pwaction": on_pwaction, "checkupdate": check_update_now})
+                      "pwstyle": on_pwstyle, "pwaction": on_pwaction, "checkupdate": check_update_now,
+                      "admin": relaunch_admin})
 
         # Symbol im Infobereich / in der Menüleiste mit Schnellaktionen
         def copy_pw_tray():
@@ -1681,6 +1855,8 @@ def main():
     except KeyboardInterrupt:
         pass
     agent.stop = True
+    # Beim Beenden sicher den UAC-Normalzustand wiederherstellen.
+    secure_desktop_restore()
 
 
 if __name__ == "__main__":
